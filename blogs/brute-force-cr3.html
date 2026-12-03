@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="light">
+    <meta name="theme-color" content="#f3f3f3">
+    <title>Brute Force CR3 (The Right Way) &#8212; x86matt</title>
+    <meta name="description" content="A smarter approach to bruteforcing CR3 using custom page tables, IDT control, and PML4 entry caching to avoid exceptions and API calls.">
+    <link rel="icon" type="image/svg+xml" href="../favicon.svg">
+    <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Sora:wght@600&amp;display=swap">
+    <link rel="stylesheet" href="../style.css">
+</head>
+
+<body>
+    <header class="titlebar">
+        <div class="titlebar__inner">
+            <a class="brand" href="../index.html" aria-label="x86matt home">
+                <img class="brand__icon" src="../favicon.svg" alt="" width="20" height="20">
+                <span class="wordmark">x86<span class="wordmark__accent">matt</span></span>
+            </a>
+            <nav class="nav" aria-label="Primary">
+                <a class="nav__link" href="../index.html">Home</a>
+                <a class="nav__link" href="blogs.html" aria-current="page">Blog</a>
+            </nav>
+        </div>
+    </header>
+
+    <main class="page">
+        <div class="breadcrumb">
+            <nav aria-label="Breadcrumb"><a href="blogs.html">Blog</a></nav>
+            <svg class="breadcrumb__sep" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m9 18 6-6-6-6" />
+            </svg>
+            <h1 class="breadcrumb__current">Brute Force CR3 (The Right Way)</h1>
+        </div>
+        <div class="article__meta">
+            <span>Matthew Dominguez</span>
+            <span class="article__meta-sep">&#183;</span>
+            <span>Dec 3, 2026</span>
+        </div>
+
+        <article class="article">
+            <p>
+                With a PML4 page frame number (assuming 4 level page addressing) and access to read arbitrary physical memory allows for you to read from any valid virtual address in the process that the PML4 belongs to. The CR3 (Control Register 3) contains the page frame number of the PML4 for the thread executing. It becomes obvious why game hackers, alongside malware developers may be interested in this PML4. They can read anything they'd like without having to attach to the process in question. This means you still have the control of being in your own address space, whilst also being able to access the memory from another address space. Where are these hackers getting the PML4 from? Most of the time the pointer path they follow is EPROCESS-&gt;KPROCESS-&gt;DirectoryTableBase. In most cases, this field will contain the CR3 value for that process. Anti-cheats started trashing this value, and coming up with clever tricks later to load the value like during thread transitions. Some anti-cheats even implemented "CR3 shuffling", meaning that the PML4 contents were copied to a new page, the new page frame number was put into the hidden CR3 value, and the old page was overwritten with garbage. This required cheat developers to refind the PML4 each time. This means hackers had to find a new approach to finding the target PML4, and sometimes do it multiple times per game.
+            </p>
+
+            <p>
+                The Bruteforce approach typically goes as so: The driver calls MmGetPhysicalMemoryRanges, and then the driver does a validation pass on each page. The validation part itself typically requires for the driver to access the content of the page, at minimum to check for a self referencing index, and then often to attempt a translation on a known valid virtual address like the image base address. Bruteforcing is sometimes looked down upon by developers, because if you are using a hypervisor the CR3 can be caught during mov instructions, and others may just have really tricky ways of getting the CR3. The downsides to bruteforcing is that it is slow. This can mean the cheat freezing for a moment, the cheat detecting the CR3 switch, and bruteforcing the new page. And, the process of validating the pages can cause a ton of exceptions to occur, which can be picked up on by the anti-cheat. If they see a ton of exceptions thrown every time the CR3 switch occurs it's an absolute indication of cheating.
+            </p>
+
+            <p>
+                Experimenting has brought me to a more focused route. If you've followed my blog you know I love playing with custom page tables. By combining two of my previous blogs, (Custom Page Tables, and Evading Exception &amp; Interrupt Detection) we will have the two primitives I use to perform this bruteforce. In the Custom Page Tables, talked about leveraging custom page tables to read and write from a game without creating allocations in the system and anti-cheats page tables. In short, this is done by copying your kernel thread's default PML4 to a different page not controlled by PatchGuard, then adding PML4 entries from the target process (the game). Then, by controlling the IDT (This can be done in multiple ways), we can have custom IDT handlers that allow us to catch exceptions and interrupts without the knowledge of the OS (more depth in the blog). Let's try to do this with zero anti-cheat-visible exceptions and zero API calls. Cheaters remove their allocations from the MMPFN database all the time, what's stopping an anti-cheat from doing it too? Lets not rely on the database. Assuming we can access physical memory arbitrarily in our custom page tables by creating a new virtual address mapping manually to a target physical page, we can literally start with 0x1000 and iterate through our whole stick of ram. This may be overkill for most scenarios and MmGetPhysicalMemoryRanges is likely fine. Any exceptions during walking will be caught, execution will be safely restored and that page will be skipped. This is how we will walk our pages. Now, for validation. We find the system's self referencing PML4 entry by checking each entry's PFN bitfield and seeing if it matches the PML4's PFN. The self referencing index is the same amongst all processes per boot. We can first do a quick check by seeing if the self referencing index, when treated as a PML4E contains the PFN as the page it is on. If so, we know it's a PML4, we can then check if it belongs to the game, sometimes this is done by decrypting it in the MMPFN database, but like I said, let's avoid the database. Even if it is there, the decryption routines depend on the Windows version, which can make it annoying to make cross build compatible. The easier way is to see if it exists in a known CR3, by iterating the EPROCESS list. If we find it we can skip. Finally, we have high trust that this is a valid PML4, and that it is not known in the EPROCESS list. However, the self referencing index could have been matching by luck. So our final round of validation is attempting a translation. Valid virtual addresses like the image base address can be found in the EPROCESS structure, however there are definitely more. My favorite is the base address. What we will do is attempt to translate the base address and read the first 2 bytes, the MZ in the dos header. If this works, then we know for 100% fact that this is the PML4 of the game.
+            </p>
+
+            <p>
+                This is where most developers stop. They have a working bruteforce function and they are set for the hills. However, I am unhappy with the idea of having to re-run the bruteforce every time the game shuffles their CR3. The fix is actually built in if you are using my custom page table read/write method, however can be used in other read/write methods too. The fix is caching the PML4 entries, not the PML4. When they switch to a new PML4 page, they are simply copying the entries over. Doing a shuffle deeper than the PML4 level would not only be slow, but it would also be unnecessary. As long as the anti-cheat is only shuffling the PML4 page, then you simply need to cache contents of that page so that you no longer need to rely on it being valid.
+            </p>
+
+            <p>
+                If you implement this all, you no longer need to worry about the downsides of bruteforcing, or obsess over finding a faster and cleaner solution that is really complex. No more cheat freezing in game, no more api calls and exception noise.
+            </p>
+
+            <p>
+                Final note: None of this shit is even relevant since I've never seen an anti-cheat implement this on Windows 11 meaning a simple OS update will likely alleviate your headache. Thanks for reading.
+            </p>
+        </article>
+
+        <div class="article__footer">
+            <a class="button" href="blogs.html">
+                <svg class="button__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m12 19-7-7 7-7" />
+                    <path d="M19 12H5" />
+                </svg>
+                Back to blog
+            </a>
+        </div>
+    </main>
+
+    <footer class="footer">&#169; 2026 Matt &#183; MIT License</footer>
+</body>
+
+</html>
